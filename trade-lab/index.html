@@ -250,6 +250,8 @@ footer a{color:#c4cde0}
     <h3 style="font-size:24px;margin:20px 0 8px">How the numbers work</h3>
     <ul class="small" style="padding-left:18px;margin:0;display:grid;gap:6px;color:#c4cde0">
      <li><b>Roster strength</b> is 65% this season's best lineup and 35% long term player value. Picks are ranked separately.</li>
+     <li><b>Projected pick slots</b> follow the standings, worst first: during the season from 5,000 sims of the remaining schedule (record, then points for), counting live scores from this week's games, otherwise from the final standings. Roster value only breaks ties, or sets the order before any games are played.</li>
+     <li><b>Live updates</b>: during the season the page refreshes standings, live scores, odds and pick slots every minute while games are on, and every 10 minutes otherwise.</li>
      <li><b>Adjusted totals</b> use a 1.25 power sum, so two 5,000 players equal about 8,500.</li>
      <li><b>Acceptance odds</b> are a hand tuned model: market value they get, lineup and window fit, positional needs, their trade history habits, and how often they trade. A ranking signal, not a calibrated probability yet.</li>
      <li><b>Scale</b>: every source is rescaled to RosterAudit's scale, so RosterAudit numbers match its site.</li>
@@ -399,10 +401,13 @@ function posStrength(assets){
  out.PICK=assets.filter(a=>a.kind==='pick').reduce((s,a)=>s+a.v,0);return out}
 const rankOf=(val,arr)=>1+arr.filter(x=>x>val+1e-6).length;
 
-async function loadLeague(lid,tok){
- setStatus('Loading league…');
+async function loadLeague(lid,tok,quiet){
+ if(!quiet)setStatus('Loading league…');
  const[lg,rosters,users,traded,drafts,state]=await Promise.all([api('league/'+lid),api(`league/${lid}/rosters`),api(`league/${lid}/users`),api(`league/${lid}/traded_picks`),api(`league/${lid}/drafts`),api('state/nfl')]);
  if(tok!==S.loadTok)throw new Error('stale');
+ S.prevRec=null;
+ if(!rosters.some(r=>(r.settings?.wins||0)+(r.settings?.losses||0)+(r.settings?.ties||0)>0)&&lg.previous_league_id){
+  try{const pr=await api(`league/${lg.previous_league_id}/rosters`);S.prevRec={};for(const r of pr||[]){const st=r.settings||{};S.prevRec[r.roster_id]={w:(st.wins||0)+(st.ties||0)/2,f:(st.fpts||0)+(st.fpts_decimal||0)/100}}}catch(e){console.warn(e)}}
  S.lg=lg;S.state=state;S.drafts=drafts;S.traded=traded;S.rawRosters=rosters;S.users=Object.fromEntries(users.map(u=>[u.user_id,u]));
  const rp=lg.roster_positions||[];
  const ov=store.get('fmt:'+lid,null);
@@ -410,7 +415,7 @@ async function loadLeague(lid,tok){
   tep:lg.scoring_settings?.bonus_rec_te||0,teams:Math.min(16,Math.max(8,lg.total_rosters||12)),dynasty:(lg.settings?.type??0)>=1};
  S.slots=rp.filter(s=>ELIG[s]).sort((a,b)=>ELIG[a].length-ELIG[b].length);S.demand=demand();
  await loadPlayers();await loadSources();if(tok!==S.loadTok)throw new Error('stale');
- buildModel();setStatus('')}
+ buildModel();if(!quiet)setStatus('')}
 
 function buildModel(){
  const lg=S.lg;S.assets={};S.teams=[];S.byRid={};
@@ -428,7 +433,12 @@ function buildModel(){
  const zs=z(S.teams.map(t=>t.strength)),zp=z(S.teams.map(t=>t.w+t.tie/2-t.l)),zf=z(S.teams.map(t=>t.fpts));
  const frac=lg.status==='in_season'?Math.min(1,(S.state?.week||0)/14):0;
  S.teams.forEach((t,i)=>{t.power=played?(1-.75*frac)*zs[i]+.75*frac*(.6*zp[i]+.4*zf[i]):zs[i]});
- [...S.teams].sort((a,b)=>a.power-b.power).forEach((t,i)=>t.projSlot=i+1);
+ // projected rookie draft slot, worst finish picks first:
+ // in season with a sim -> projected final seed; games played -> current standings (record, then points for);
+ // new league year with no games -> last season's standings; otherwise roster strength
+ const prev=S.prevRec&&Object.keys(S.prevRec).length?S.prevRec:null;
+ const slotKey=t=>S.odds?.[t.rid]?-S.odds[t.rid].seed:played?(t.w+t.tie/2)*1e5+t.fpts:prev?.[t.rid]?prev[t.rid].w*1e5+prev[t.rid].f:t.power;
+ [...S.teams].sort((a,b)=>slotKey(a)-slotKey(b)||a.power-b.power).forEach((t,i)=>t.projSlot=i+1);
  // picks
  const cur=+lg.season,curDraft=S.drafts.find(d=>+d.season===cur);
  const start=curDraft&&curDraft.status!=='complete'?cur:cur+1;S.pickSeasons=[start,start+1,start+2];
@@ -573,7 +583,7 @@ function setStatus(t){const b=$('#goBtn');b.innerHTML=t?`<span class="loading"><
 function renderChips(){const f=S.f;
  const c=[f.dynasty?'Dynasty':'Redraft',f.qbs===2?'Superflex':'1QB',`${f.teams} teams`,f.ppr===1?'PPR':f.ppr===.5?'Half PPR':'Standard',f.tep?`TE premium +${f.tep}`:null,
   f.dynasty?({ra:'Values: RosterAudit',fc:'Values: FantasyCalc',dp:'Values: DynastyProcess',dd:'Values: Dynasty Dealer',blend:`Values: blend RA ${S.w.ra} · FC ${S.w.fc} · DP ${S.w.dp} · DD ${S.w.dd}`}[S.srcMode]):'FantasyCalc redraft',...SRCS.filter(s=>S.src[s]===false).map(s=>`${s.toUpperCase()} unavailable`)].filter(Boolean);
- $('#fmtChips').innerHTML=c.map(x=>`<span class="chip">${esc(x)}</span>`).join('');
+ $('#fmtChips').innerHTML=c.map(x=>`<span class="chip">${esc(x)}</span>`).join('')+liveChip();
  $('#sQbs').value=f.qbs;$('#sTeams').value=f.teams;$('#sPpr').value=f.ppr;$('#sTep').value=f.tep>=1?1:f.tep>0?.5:0;$('#sDyn').value=String(f.dynasty);$('#sConsol').checked=S.consol;
  for(const[k,id]of[['ra','wRa'],['fc','wFc'],['dp','wDp'],['dd','wDd']]){$('#'+id).value=S.w[k];$('#'+id+'V').textContent=S.w[k]}
  $('#sSmash').value=Math.round(S.smash*100);$('#sSmashV').textContent=Math.round(S.smash*100)+'%';$('#sFloor').value=Math.round(S.floor*100);$('#sFloorV').textContent=Math.round(S.floor*100)+'%'}
@@ -594,9 +604,9 @@ $('#meSel').addEventListener('change',e=>{S.myRid=+e.target.value;S.odds=simOdds
 
 async function openLeague(lid){
  const tok=S.loadTok=(S.loadTok||0)+1;
- try{store.set('league',lid);S.myRid=null;S.hist=null;await loadLeague(lid,tok);resetCalc();
+ try{store.set('league',lid);S.myRid=null;S.hist=null;S.odds=null;await loadLeague(lid,tok);resetCalc();
   $('#meSel').innerHTML=S.teams.map(t=>`<option value="${t.rid}">Viewing as ${esc(t.mgr)}</option>`).join('');$('#meSel').value=S.myRid;$('#meSel').hidden=false;
-  try{await loadSchedule();S.odds=simOdds()}catch(e){console.warn(e);S.sched=null;S.odds=null}if(tok!==S.loadTok)return;
+  try{await loadSchedule();await loadLive().catch(e=>console.warn(e));S.odds=simOdds();if(S.odds)buildModel();S.liveAt=Date.now()}catch(e){console.warn(e);S.sched=null;S.odds=null}if(tok!==S.loadTok)return;
   renderAll();if(!location.hash)location.hash='#league';
   $('#logBody').innerHTML='<div class="card empty"><h3><span class="loading"></span> Loading every season of trades</h3><p>Following the league back through each season and pricing every deal at the time and today.</p></div>';
   await loadHistory(tok);if(tok===S.loadTok){renderAll();if(S.tok)loadMine()}}catch(err){if(err.message==='stale')return;setStatus('');toast(err.message);console.error(err)}}
@@ -1024,6 +1034,28 @@ async function loadSchedule(){
  res.forEach((arr,i)=>{const w=i+1,g={};for(const m of arr||[]){if(m.matchup_id==null)continue;(g[m.matchup_id]=g[m.matchup_id]||[]).push(m);if(w<=last&&m.points>0)(scores[m.roster_id]=scores[m.roster_id]||[]).push(m.points)}
   pairs[w]=Object.values(g).filter(x=>x.length===2).map(x=>[x[0].roster_id,x[1].roster_id,x[0].points,x[1].points])});
  S.sched={pairs,scores,last,ps,cur:+S.state.week}}
+/* ---------- LIVE: this week's scores and NFL game status ---------- */
+async function loadLive(){
+ const s=S.sched;if(!s)return;const wk=s.cur;if(!wk||wk>=s.ps||wk<=s.last){s.live=null;return}
+ const[arr,games]=await Promise.all([api(`league/${S.lg.league_id}/matchups/${wk}`),getJSON(`https://api.sleeper.app/schedule/nfl/regular/${S.lg.season}`).catch(()=>[])]);
+ const gs={};for(const g of games||[])if(+g.week===wk){gs[g.home]=g.status;gs[g.away]=g.status}
+ const left=st=>st==='complete'?0:st==='in_game'?.5:st==='pre_game'?1:0;
+ const pts={},rem={};let started=0,inGame=0,done=0;for(const st of Object.values(gs)){if(st!=='pre_game')started++;if(st==='in_game')inGame++;if(st==='complete')done++}
+ for(const m of arr||[]){const st=(m.starters||[]).filter(x=>x&&x!=='0');pts[m.roster_id]=m.points||0;
+  rem[m.roster_id]=st.length?st.reduce((a,id)=>a+left(gs[S.P?.[id]?.t||id]),0)/st.length:1}
+ s.live=started?{week:wk,pts,rem,inGame,done,games:Object.keys(gs).length/2}:null;S.liveGames=inGame/2}
+function liveChip(){if(!S.lg||S.lg.status!=='in_season'||!S.liveAt)return'';const t=new Date(S.liveAt).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
+ return `<span class="chip" style="border-color:var(--mint);color:var(--mint)">${S.liveGames>0?`Live · ${S.liveGames} game${S.liveGames>1?'s':''} on`:'Auto updating'} · ${t}</span>`}
+async function refreshLive(){
+ if(!S.lg||S.liveBusy||document.hidden)return;
+ if($('#ov').classList.contains('on')||['INPUT','SELECT','TEXTAREA'].includes(document.activeElement?.tagName))return;
+ S.liveBusy=true;const tok=S.loadTok;
+ try{await loadLeague(S.lg.league_id,tok,true);if(S.hist){valueHistory();applyHabits()}
+  try{await loadSchedule();await loadLive().catch(e=>console.warn(e));S.odds=simOdds();if(S.odds)buildModel();if(S.hist){valueHistory();applyHabits()}}catch(e){console.warn(e);S.odds=null}
+  if(tok!==S.loadTok)return;S.liveAt=Date.now();renderChips();renderLeague();renderCalcTeams();renderCalc();renderRookies()}
+ catch(e){if(e.message!=='stale')console.warn(e)}finally{S.liveBusy=false}}
+setInterval(()=>{if(!S.lg||!S.liveAt||S.lg.status!=='in_season')return;const every=S.liveGames>0?6e4:6e5;if(Date.now()-S.liveAt>=every)refreshLive()},15e3);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&S.lg&&S.liveAt&&Date.now()-S.liveAt>6e4)refreshLive()});
 function rng(seed){return()=>{seed|=0;seed=seed+0x6D2B79F5|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
 function bracketOrder(P){let B=1;while(B<P)B*=2;let o=[1];while(o.length<B){const m=o.length*2+1;o=o.flatMap(x=>[x,m-x])}return o}
 function simOdds(over={},N=5000){
@@ -1035,12 +1067,14 @@ function simOdds(over={},N=5000){
   mu[t.rid]=wt*ppg+(1-wt)*M*t.win/meanWin+0.8*M*(over[t.rid]||0)/meanWin}
  const P=Math.min(S.lg.settings.playoff_teams||6,n),rt=S.lg.settings.playoff_round_type||0,rids=teams.map(t=>t.rid),out={};
  for(const r of rids)out[r]={po:0,ti:0,bye:0,seed:0};
- const fixed=[],sim=[];for(let w=s.last+1;w<s.ps;w++)for(const p of s.pairs[w]||[])(w<s.cur&&p[2]>0&&p[3]>0?fixed:sim).push(p);
+ const L=s.live,fixed=[],sim=[],lv=[];for(let w=s.last+1;w<s.ps;w++)for(const p of s.pairs[w]||[])(w<s.cur&&p[2]>0&&p[3]>0?fixed:L&&w===L.week?lv:sim).push(p);
  const bW={},bF={};for(const t of teams){bW[t.rid]=t.w+t.tie/2;bF[t.rid]=t.fpts}
  const order=bracketOrder(P),R=rng(20261124);
  const g=r=>{const u=R()||1e-9,v=R();return mu[r]+SD*Math.sqrt(-2*Math.log(u))*Math.cos(6.2831853*v)};
+ const gl=r=>{const rem=L.rem[r]??1,u=R()||1e-9,v=R();return(L.pts[r]||0)+rem*mu[r]+SD*Math.sqrt(rem)*Math.sqrt(-2*Math.log(u))*Math.cos(6.2831853*v)};
  for(let i=0;i<N;i++){const W={...bW},F={...bF};
   for(const p of fixed){W[p[2]>p[3]?p[0]:p[1]]++;F[p[0]]+=p[2];F[p[1]]+=p[3]}
+  for(const p of lv){const a=gl(p[0]),b=gl(p[1]);W[a>b?p[0]:p[1]]++;F[p[0]]+=a;F[p[1]]+=b}
   for(const p of sim){const a=g(p[0]),b=g(p[1]);W[a>b?p[0]:p[1]]++;F[p[0]]+=a;F[p[1]]+=b}
   const seeds=rids.slice().sort((x,y)=>W[y]-W[x]||F[y]-F[x]);seeds.forEach((r,k)=>out[r].seed+=k+1);
   const po=seeds.slice(0,P);po.forEach(r=>out[r].po++);
@@ -1141,7 +1175,7 @@ function renderRookies(){
  picks.forEach(a=>{a._slot=a.slot||S.byRid[a.orig]?.projSlot||n});picks.sort((a,b)=>a.round-b.round||a._slot-b._slot);
  const exact=picks.some(a=>a.exact);const rounds=[...new Set(picks.map(a=>a.round))];
  const tally=S.teams.map(t=>{const mine=picks.filter(a=>a.owner===t.rid);return{t,n:mine.length,v:mine.reduce((s,a)=>s+a.v,0),first:mine.filter(a=>a.round===1).length}}).sort((a,b)=>b.v-a.v);const mx=Math.max(...tally.map(x=>x.v),1);
- box.innerHTML=`<div class="sec-h"><div><h2>${season} rookie draft</h2><p class="mute small">${exact?'Draft order is set in Sleeper.':'Order is projected from current standings and roster strength, worst team picks first. It locks once Sleeper sets the draft order.'} Rookie rankings will show here once the value sources add the ${season} class, usually by spring.</p></div></div>
+ box.innerHTML=`<div class="sec-h"><div><h2>${season} rookie draft</h2><p class="mute small">${exact?'Draft order is set in Sleeper.':'Order is projected from the standings, worst team picks first: during the season it comes from simulating the rest of the schedule with live scores, and it updates on its own. It locks once Sleeper sets the draft order.'} Rookie rankings will show here once the value sources add the ${season} class, usually by spring.</p></div></div>
  <div class="grid2" style="align-items:start">
   <div class="card">${rounds.map(r=>`<h3 style="font-size:20px;margin:${r===1?0:14}px 0 6px">Round ${r}</h3>${picks.filter(a=>a.round===r).map(a=>{const own=S.byRid[a.owner],orig=S.byRid[a.orig];return `<div class="mrow" ${a.owner===S.myRid?'style="background:rgba(0,212,180,.07)"':''}><b class="disp" style="font-size:20px;width:48px">${r}.${String(a._slot).padStart(2,'0')}</b><div class="nm"><b>${esc(own?.mgr||'')}</b><small>${a.owner!==a.orig?'via '+esc(orig?.mgr||''):'own pick'}${a.tier?' · '+a.tier:''}</small></div><b class="num">${fmt(a.v)}</b>${a.owner!==S.myRid?`<button class="btn sm" data-tradefor="${esc(a.id)}">Trade for</button>`:''}</div>`}).join('')}`).join('')}</div>
   <div class="card"><h3 style="font-size:22px;margin-bottom:8px">Draft capital by manager</h3>${tally.map(x=>`<div class="mrow"><div class="nm"><b>${esc(x.t.mgr)}</b><small>${x.n} picks · ${x.first} first${x.first===1?'':'s'}</small><div class="bar2" style="margin-top:4px"><i style="width:${x.v/mx*100}%;background:${x.t.rid===S.myRid?'var(--mint)':'var(--violet)'}"></i></div></div><b class="num">${fmt(x.v)}</b></div>`).join('')}</div>
